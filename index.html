@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Research Radar</title>
+  <link rel="stylesheet" href="styles.css">
+  <meta name="description" content="Personal scientific-literature radar">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Research Radar">
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="icons/favicon-16.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+</head>
+<body class="theme-light">
+  <div id="app" class="app">
+    <aside class="sidebar" id="sidebar" aria-label="navigation"></aside>
+    <div class="main">
+      <header class="topbar">
+        <button class="icon-btn menu-btn" id="menuBtn" aria-label="menu">☰</button>
+        <div class="topbar-title" id="topbarTitle">Research Radar</div>
+        <div class="topbar-actions">
+          <span class="engine-dot" id="engineDot" title=""></span>
+          <button class="icon-btn" id="themeBtn" aria-label="theme">◐</button>
+        </div>
+      </header>
+      <main class="content" id="view" aria-live="polite"><div class="boot-splash">Research Radar</div></main>
+      <div id="modalRoot"></div>
+      <div id="toastRoot" class="toast-root" aria-live="assertive"></div>
+    </div>
+  </div>
+  <script src="config.js"></script>
+  <script src="app.js" defer></script>
+</body>
+</html>
