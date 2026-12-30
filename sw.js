@@ -1,6 +1,9 @@
 // Research Radar — service worker of the installable app.
 // Caches the static shell (network first, cache as offline fallback). Data requests to the backend are
 // never intercepted: they always go to the network (they carry a session token and must be fresh).
+// Several apps of the owner live on the same host (GitHub Pages shares one origin across repositories),
+// so this worker touches only its own cache names and only pages under its own scope.
+const CACHE_PREFIX = 'rr-shell-';
 const CACHE = 'rr-shell-1.2.0-191edda9';
 const SHELL = ['./', './index.html', './app.js', './styles.css', './config.js', './manifest.json',
   './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/apple-touch-icon.png',
@@ -13,9 +16,10 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
+  // Remove only older caches OF THIS APP. Caches of other apps on the same origin are never deleted.
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()));
 });
 
