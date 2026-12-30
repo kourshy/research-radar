@@ -12,8 +12,10 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Research Radar">
   <link rel="manifest" href="manifest.json">
-  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
-  <link rel="icon" type="image/png" sizes="16x16" href="icons/favicon-16.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/png" sizes="16x16" href="icons/favicon-16.png" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-dark-32.png" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/png" sizes="16x16" href="icons/favicon-dark-16.png" media="(prefers-color-scheme: dark)">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 </head>
 <body class="theme-light">
@@ -28,7 +30,7 @@
           <button class="icon-btn" id="themeBtn" aria-label="theme">◐</button>
         </div>
       </header>
-      <main class="content" id="view" aria-live="polite"><div class="boot-splash">Research Radar</div></main>
+      <main class="content" id="view" aria-live="polite"><div class="boot-splash"><img class="brand-mark" width="76" height="76" alt="" src="data:image/png;base64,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"></div></main>
       <div id="modalRoot"></div>
       <div id="toastRoot" class="toast-root" aria-live="assertive"></div>
     </div>

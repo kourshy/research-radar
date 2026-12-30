@@ -4,10 +4,11 @@
 // Several apps of the owner live on the same host (GitHub Pages shares one origin across repositories),
 // so this worker touches only its own cache names and only pages under its own scope.
 const CACHE_PREFIX = 'rr-shell-';
-const CACHE = 'rr-shell-1.2.0-191edda9';
+const CACHE = 'rr-shell-1.3.0-f372d5ff';
 const SHELL = ['./', './index.html', './app.js', './styles.css', './config.js', './manifest.json',
   './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/apple-touch-icon.png',
-  './icons/favicon-48.png', './icons/favicon-32.png', './icons/favicon-16.png'];
+  './icons/favicon-16.png', './icons/favicon-32.png', './icons/favicon-48.png',
+  './icons/favicon-dark-16.png', './icons/favicon-dark-32.png', './icons/favicon-dark-48.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE)
