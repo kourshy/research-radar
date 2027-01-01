@@ -30,7 +30,12 @@
       'pwa.signout': 'Sign out', 'pwa.install': 'Install app', 'pwa.installed': 'App installed', 'pwa.install_hint': 'From the browser menu choose “Install app” or “Add to Home screen”.',
       'pwa.install_hint_ios': 'On iPhone: tap Share, then “Add to Home Screen”.', 'pwa.downloaded': 'Downloading {name}', 'err.UNAUTHENTICATED': 'Please sign in again.', 'err.SETUP': 'Setup required',
       // v1.3: brand identity, bottom tabs, pull to refresh
-      'app.tagline': 'Literature radar', 'pwa.refresh': 'Pull to refresh', 'pwa.refreshing': 'Updating…'
+      'app.tagline': 'Literature radar', 'pwa.refresh': 'Pull to refresh', 'pwa.refreshing': 'Updating…',
+      // v1.5: automatic upgrade after a code update, hidden score rows of inactive projects
+      'app.upgraded': 'Research Radar was updated: {notes}. A rescore is queued and runs with the next engine run (“Run now”).',
+      'app.upgraded_plain': 'taxonomy and schema',
+      'art.hidden_scores': '{n} score row(s) of inactive projects are hidden here; the pending rescore rebuilds them.',
+      'art.hidden_only': 'Only inactive projects scored this article so far. The pending rescore (next engine run) rebuilds its score.'
     }
   };
 
@@ -114,7 +119,8 @@
     // Preferences survive reloads when storage is available; the Apps Script sandbox may deny it (then in-memory).
     var memStore = {};
     function storeGet(key) { try { var v = localStorage.getItem(key); return v === null ? (key in memStore ? memStore[key] : null) : v; } catch (e) { return key in memStore ? memStore[key] : null; } }
-    function storeSet(key, value) { memStore[key] = value; try { localStorage.setItem(key, value); } catch (e) { /* ignore */ } }
+    // Returns false when storage is denied (the value then lives in memory for this page only).
+    function storeSet(key, value) { memStore[key] = value; try { localStorage.setItem(key, value); return true; } catch (e) { return false; } }
     function applyTheme(theme, persist) {
       S.theme = theme === 'dark' ? 'dark' : 'light';
       document.body.className = 'theme-' + S.theme;
@@ -131,8 +137,8 @@
       e.code = code;
       return e;
     }
-    function API(name) {
-      var args = Array.prototype.slice.call(arguments, 1);
+    // One server round trip (google.script.run, the JSON backend of the installable app, or the local preview).
+    function callServer(name, args) {
       return new Promise(function (resolve, reject) {
         if (window.RR_PREVIEW) {
           fetch('/api/' + name, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(args) })
@@ -147,6 +153,93 @@
         runner['api_' + name].apply(null, args);
       });
     }
+    // ------------------------------------------------------------ read cache (stale-while-revalidate)
+    // A server round trip costs 1–4 s on Apps Script, and every page used to wait for one. Read answers are
+    // kept here — in memory, and across reloads where storage is available — and served at once: the page
+    // renders immediately, the network refreshes the entry in the background, and the view re-renders only
+    // when the fresh answer differs and the user is not typing in it. Any successful write drops the whole
+    // cache, so nothing the app changed is ever shown stale; entries younger than FRESH_MS skip the network.
+    var READS = { getBootstrap: 1, getDashboard: 1, getTopicGraph: 1, getTrends: 1, queryArticles: 1, getArticle: 1, listProjects: 1, listClusters: 1, listKeywords: 1, listFollowing: 1, listSources: 1, getMonitor: 1, listLogs: 1, listSettings: 1, setupStatus: 1, exportJson: 1, exportCsv: 1, exportBibtex: 1, exportMarkdown: 1 };
+    var FRESH_MS = 45000, MEMO_MAX = 80, PERSIST_KEY = 'rr.cache.v1', PERSIST_MAX_BYTES = 1500000;
+    var PERSIST = { getBootstrap: 1, getDashboard: 1, getArticle: 16, queryArticles: 6 }; // entries kept across reloads, per API
+    var memo = new Map(), inflight = new Map(), subs = new Map(), gen = 0, persistTimer = null;
+    var storageOk = storeSet('rr.probe', '1'); // storage denied (Apps Script sandbox, private mode)? → memory only
+    function cacheKey(name, args) { return name + ':' + JSON.stringify(args); }
+    function argsOf(list) { return Array.prototype.slice.call(list, 1); }
+    function storeValue(key, value) {
+      memo.delete(key); memo.set(key, { at: Date.now(), value: value });
+      while (memo.size > MEMO_MAX) memo.delete(memo.keys().next().value);
+      schedulePersist();
+    }
+    function schedulePersist() { if (!storageOk || persistTimer) return; persistTimer = setTimeout(persistNow, 400); }
+    function persistNow() {
+      persistTimer = null;
+      var out = {}, size = 0, counts = {}, keys = Array.from(memo.keys());
+      keys.reverse(); // newest first
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i], name = k.slice(0, k.indexOf(':')), entry = memo.get(k), json;
+        if (!PERSIST[name] || (counts[name] || 0) >= PERSIST[name]) continue;
+        try { json = JSON.stringify(entry.value); } catch (e) { continue; }
+        if (json.length > 250000 || size + json.length > PERSIST_MAX_BYTES) continue;
+        counts[name] = (counts[name] || 0) + 1; size += json.length; out[k] = { at: entry.at, v: entry.value };
+      }
+      try { storeSet(PERSIST_KEY, JSON.stringify(out)); } catch (e) { /* quota or sandbox: memory only */ }
+    }
+    (function loadPersisted() {
+      if (!storageOk) return;
+      var raw = storeGet(PERSIST_KEY);
+      if (!raw) return;
+      try { var o = JSON.parse(raw); Object.keys(o).forEach(function (k) { memo.set(k, { at: 0, value: o[k].v }); }); } // at = 0: always revalidated on first use after a reload
+      catch (e) { storeSet(PERSIST_KEY, ''); }
+    })();
+    function cacheClear() { gen++; memo.clear(); subs.clear(); if (storageOk) storeSet(PERSIST_KEY, ''); }
+    function notify(key, value) { var list = subs.get(key); if (!list) return; subs.delete(key); list.forEach(function (cb) { try { cb(value); } catch (e) { console.error('[RR] cache update', e); } }); }
+    // Fetches and stores the answer; identical requests share one round trip. A write during the flight invalidates it.
+    function fetchAndStore(name, args, key) {
+      if (inflight.has(key)) return inflight.get(key);
+      var g = gen;
+      var p = callServer(name, args).then(function (v) { inflight.delete(key); if (g === gen) storeValue(key, v); return v; }, function (e) { inflight.delete(key); throw e; });
+      inflight.set(key, p);
+      p.catch(function () { /* reported by whoever consumes the promise; a prefetch consumes nothing */ });
+      return p;
+    }
+    function revalidate(name, args, key, entry) {
+      if (entry.refreshing) return;
+      entry.refreshing = true;
+      var g = gen;
+      callServer(name, args).then(function (v) { if (g !== gen) return; storeValue(key, v); notify(key, v); }, function () { /* offline or error: keep the stale entry; the next visit retries */ })
+        .then(function () { var e = memo.get(key); if (e) e.refreshing = false; });
+    }
+    function withMeta(p, name, args, key, fromCache) {
+      p.key = key; p.fromCache = fromCache;
+      p.updated = function (cb) { if (!subs.has(key)) subs.set(key, []); subs.get(key).push(cb); return p; }; // called with the fresh answer of a background refresh
+      p.refetch = function () { return fresh.apply(null, [name].concat(args)); };
+      return p;
+    }
+    function API(name) {
+      var args = argsOf(arguments), key = cacheKey(name, args);
+      if (!READS[name]) return callServer(name, args).then(function (v) { cacheClear(); return v; }); // a write: nothing cached may predate it
+      var hit = memo.get(key);
+      if (hit) {
+        memo.delete(key); memo.set(key, hit); // least recently used leaves first
+        if (Date.now() - hit.at > FRESH_MS) revalidate(name, args, key, hit);
+        return withMeta(Promise.resolve(hit.value), name, args, key, true);
+      }
+      return withMeta(fetchAndStore(name, args, key), name, args, key, false);
+    }
+    // The network answer, replacing whatever was cached (explicit refreshes, Retry).
+    function fresh(name) {
+      var args = argsOf(arguments), key = cacheKey(name, args);
+      return callServer(name, args).then(function (v) { if (READS[name]) storeValue(key, v); return v; });
+    }
+    // Warms the cache for a page the user is about to open (hover / press on a link). Never rejects to the caller.
+    function prefetch(name) {
+      if (!READS[name]) return Promise.resolve(null);
+      var args = argsOf(arguments), key = cacheKey(name, args), hit = memo.get(key);
+      if (hit && Date.now() - hit.at <= FRESH_MS) return Promise.resolve(hit.value);
+      return fetchAndStore(name, args, key).catch(function () { return null; });
+    }
+    function cached(name) { var e = memo.get(cacheKey(name, argsOf(arguments))); return e ? e.value : undefined; }
     function errorMessage(e) {
       var code = e && e.code ? e.code : 'INTERNAL';
       var key = 'err.' + code;
@@ -201,12 +294,12 @@
     function input(type, value, attrs) { var el = h('input', Object.assign({ type: type || 'text', class: 'input' }, attrs || {})); if (value !== undefined && value !== null) el.value = value; return el; }
 
     // ------------------------------------------------------------ components
-    function toast(msg, type) {
+    function toast(msg, type, ms) {
       var root = document.getElementById('toastRoot');
       if (!root) return;
       var el = h('div', { class: 'toast ' + (type || '') }, msg);
       root.appendChild(el);
-      setTimeout(function () { el.remove(); }, type === 'err' ? 7000 : 4000);
+      setTimeout(function () { el.remove(); }, ms || (type === 'err' ? 7000 : 4000));
     }
     function modal(opts) {
       var root = document.getElementById('modalRoot');
@@ -335,13 +428,42 @@
         dot.title = t('mon.engine_state') + ': ' + (sc.paused ? t('mon.paused') : (sc.active ? t('mon.trigger_active') : t('mon.no_trigger')));
       }
     }
-    function refreshBootstrap() { return API('getBootstrap').then(function (b) { S.bootstrap = b; renderTopbar(); renderNav(); return b; }); }
+    // Explicit refresh (pull-to-refresh, after "Run now"): everything cached is dropped, then the bootstrap
+    // is fetched; the route that follows reads fresh answers.
+    function refreshBootstrap() { cacheClear(); return fresh('getBootstrap').then(function (b) { S.bootstrap = b; renderTopbar(); renderNav(); return b; }); }
+    // Invalidates everything rendered into `root` so far (a late answer of the previous page is ignored).
+    function bump(root) { root._rrToken = (root._rrToken || 0) + 1; return root._rrToken; }
+    // The position the previous visit of this hash was left at (set by route(), consumed once rendered).
+    function settleScroll() { if (S.scrollTarget === null || S.scrollTarget === undefined) return; var y = S.scrollTarget; S.scrollTarget = null; try { window.scrollTo(0, y); } catch (e) { window.scrollTo(0, y); } }
+    // Skeleton → data → render, with the shared cache semantics: a cached answer renders at once, a
+    // background refresh re-renders when the data changed and the user is not working in the view (a
+    // focused field, or any field they changed since the render — unsaved edits are never wiped).
+    function loadOrFail(root, promise, render) {
+      var token = bump(root), last = null, dirty = false;
+      var mark = function () { dirty = true; };
+      if (root._rrDirtyOff) root._rrDirtyOff();
+      root.addEventListener('input', mark); root.addEventListener('change', mark);
+      root._rrDirtyOff = function () { root.removeEventListener('input', mark); root.removeEventListener('change', mark); root._rrDirtyOff = null; };
+      clear(root).appendChild(stateBlock('loading'));
+      var current = function () { return root._rrToken === token && document.body.contains(root); };
+      var draw = function (data) { last = data; clear(root); try { render(data); } catch (e) { clear(root).appendChild(stateBlock('error', String(e && e.message || e))); } settleScroll(); };
+      promise.then(function (data) { if (current()) draw(data); })
+        .catch(function (e) { if (current()) clear(root).appendChild(stateBlock('error', errorMessage(e), function () { loadOrFail(root, promise.refetch ? promise.refetch() : promise, render); })); });
+      if (promise.updated) promise.updated(function (data) {
+        if (!current() || dirty) return;
+        var a = document.activeElement;
+        if (a && a !== document.body && root.contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return; // the user is working here: keep it as it is
+        if (last !== null && JSON.stringify(data) === JSON.stringify(last)) return;
+        draw(data);
+      });
+    }
 
     window.RR = {
-      S: S, t: t, API: API, errFrom: errFrom, showErr: showErr, errorMessage: errorMessage, h: h, clear: clear, field: field, select: select, input: input, toast: toast, modal: modal, confirm: confirmDialog,
+      S: S, t: t, API: API, fresh: fresh, prefetch: prefetch, cached: cached, cacheClear: cacheClear, errFrom: errFrom, showErr: showErr, errorMessage: errorMessage, h: h, clear: clear, field: field, select: select, input: input, toast: toast, modal: modal, confirm: confirmDialog,
       pager: pager, chip: chip, state: stateBlock, empty: emptyBlock, fmtDate: fmtDate, num: num, arr: arr, score: score, download: download, link: link, safeUrl: safeUrl, copyText: copyText,
       healthChip: healthChip, outcomeLabel: outcomeLabel, jobStatusChip: jobStatusChip, parseHash: parseHash, go: go, renderNav: renderNav, renderTopbar: renderTopbar,
-      applyTheme: applyTheme, refreshBootstrap: refreshBootstrap, BOTTOM: BOTTOM, storeGet: storeGet, storeSet: storeSet, icon: icon, brandMark: brandMark
+      applyTheme: applyTheme, refreshBootstrap: refreshBootstrap, BOTTOM: BOTTOM, storeGet: storeGet, storeSet: storeSet, icon: icon, brandMark: brandMark,
+      loadOrFail: loadOrFail, bump: bump, settleScroll: settleScroll
     };
   })();
 
@@ -393,6 +515,7 @@
     function clearSession() {
       P.token = ''; P.email = '';
       R.storeSet(SESSION_KEY, ''); R.storeSet(EMAIL_KEY, '');
+      if (R.cacheClear) R.cacheClear(); // cached answers belong to the session that is ending
       try { if (window.google && window.google.accounts && window.google.accounts.id) window.google.accounts.id.disableAutoSelect(); } catch (e) { /* ignore */ }
     }
     function ready() { return P.token ? Promise.resolve(P.token) : requireSession(); }
@@ -532,7 +655,7 @@
     var NS = 'http://www.w3.org/2000/svg';
     var W = 960, H = 620, PAD = 44;
     var TIER_RING = { core: 0.26, adjacent: 0.42, exploratory: 0.58 }, OUTER = 0.86, TIER_ORDER = { core: 0, adjacent: 1, exploratory: 2 };
-    var G = { range: 'all' };
+    var G = { range: 'all' }, seq = 0;
     function svgEl(tag, attrs) { var e = document.createElementNS(NS, tag); Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); }); return e; }
     function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
@@ -601,7 +724,7 @@
       function rangeBtn(id, label) { var btn = h('button', { class: G.range === id ? 'active' : '', onclick: function () { G.range = id; seg.querySelectorAll('button').forEach(function (b) { b.classList.toggle('active', b === btn); }); load(); } }, label); return btn; }
       seg.appendChild(rangeBtn('all', t('graph.range_all'))); seg.appendChild(rangeBtn('30d', t('graph.range_30d')));
       root.appendChild(h('div', { class: 'toolbar' }, h('h1', { style: 'margin:0;font-size:20px' }, t('graph.title')), h('span', { class: 'spacer' }), seg,
-        h('button', { class: 'btn secondary small', onclick: load }, t('graph.refresh'))));
+        h('button', { class: 'btn secondary small', onclick: function () { load(true); } }, t('graph.refresh'))));
       root.appendChild(h('p', { class: 'muted small', style: 'margin:0 0 10px' }, t('graph.subtitle')));
       var body = h('div', { class: 'graph-layout' });
       var stage = h('div', { class: 'card graph-stage' });
@@ -612,13 +735,18 @@
         h('span', { class: 'small muted', style: 'margin-left:auto' }, t('graph.stronger')));
       root.appendChild(h('div', { class: 'row', style: 'margin-top:8px' }, legend, h('span', { class: 'spacer' }), status));
       panel.appendChild(h('p', { class: 'muted small' }, t('graph.select_hint')));
-      load();
-      function load() {
+      load(false);
+      function load(force) {
+        var mine = ++seq;
         clear(stage).appendChild(R.state('loading'));
-        R.API('getTopicGraph').then(function (data) {
+        // the first visit waits for the server; a revisit draws the cached graph at once; Refresh asks the server
+        var promise = force ? R.fresh('getTopicGraph') : R.API('getTopicGraph');
+        promise.then(function (data) {
+          if (mine !== seq) return;
           status.textContent = t('graph.live') + ' · ' + t('graph.updated') + ' ' + R.fmtDate(data.generated_at, true) + ' · ' + R.num(data.totals.feed) + ' ' + t('graph.articles');
           try { render(data); } catch (e) { clear(stage).appendChild(R.state('error', String(e && e.message || e))); }
-        }).catch(function (e) { clear(stage).appendChild(R.state('error', R.errorMessage(e), load)); });
+          R.settleScroll();
+        }).catch(function (e) { if (mine === seq) clear(stage).appendChild(R.state('error', R.errorMessage(e), function () { load(true); })); });
       }
       function render(data) {
         if (root._rrGraphCleanup) root._rrGraphCleanup(); // window listeners of a previous render
@@ -756,13 +884,7 @@
     var R = window.RR;
     var V = R.V = R.V || {};
     var t = R.t, h = R.h, clear = R.clear;
-    function loadOrFail(root, promise, render) {
-      clear(root).appendChild(R.state('loading'));
-      promise.then(function (data) {
-        clear(root);
-        try { render(data); } catch (e) { clear(root).appendChild(R.state('error', String(e && e.message || e))); }
-      }).catch(function (e) { clear(root).appendChild(R.state('error', R.errorMessage(e), function () { loadOrFail(root, promise, render); })); });
-    }
+    var loadOrFail = function (root, promise, render) { R.loadOrFail(root, promise, render); }; // shared (ClientCore): cached answers render at once
     function activeProjects() { return ((R.S.bootstrap || {}).projects || []).filter(function (p) { return p.active !== false; }); }
 
     // ------------------------------------------------------------ Dashboard
@@ -898,15 +1020,27 @@
       root._rrRefresh = function () { reload(); };
       root.addEventListener('rr-refresh', root._rrRefresh);
       function reload() { F.page = 1; load(); }
+      var seq = 0;
+      function draw(r) {
+        clear(list); clear(pageBox);
+        count.textContent = t('common.results', { n: r.total });
+        if (!r.items.length) { list.appendChild(R.empty(t(F.view === 'feed' ? 'feed.empty' : 'common.empty'))); R.settleScroll(); return; }
+        var multi = activeProjects().length > 1;
+        r.items.forEach(function (it) { list.appendChild(articleCard(it, load, multi)); });
+        pageBox.appendChild(R.pager(r.total, r.page, r.page_size, function (p) { F.page = p; load(); window.scrollTo({ top: 0, behavior: 'smooth' }); }));
+        R.settleScroll();
+      }
       function load() {
+        var mine = ++seq;
         clear(list).appendChild(R.state('loading'));
-        R.API('queryArticles', Object.assign({}, F)).then(function (r) {
-          clear(list); clear(pageBox);
-          count.textContent = t('common.results', { n: r.total });
-          if (!r.items.length) { list.appendChild(R.empty(t(F.view === 'feed' ? 'feed.empty' : 'common.empty'))); return; }
-          r.items.forEach(function (it) { list.appendChild(articleCard(it, load)); });
-          pageBox.appendChild(R.pager(r.total, r.page, r.page_size, function (p) { F.page = p; load(); window.scrollTo({ top: 0, behavior: 'smooth' }); }));
-        }).catch(function (e) { clear(list).appendChild(R.state('error', R.errorMessage(e), load)); });
+        var promise = R.API('queryArticles', Object.assign({}, F));
+        promise.then(function (r) { if (mine === seq) draw(r); }).catch(function (e) { if (mine === seq) clear(list).appendChild(R.state('error', R.errorMessage(e), load)); });
+        if (promise.updated) promise.updated(function (r) { // background refresh of a page shown from the cache
+          if (mine !== seq || !document.body.contains(list)) return;
+          var a = document.activeElement;
+          if (a && a !== document.body && root.contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return;
+          draw(r);
+        });
       }
       load();
     };
@@ -915,22 +1049,27 @@
         R.API('saveLibrary', item.article_id, { read_status: v }).then(function () { R.toast(t('common.saved_ok'), 'ok'); onChange && onChange(); }).catch(R.showErr);
       });
     }
-    function articleCard(it, onChange) {
+    // Opens the detail before the click: a press or a hover starts the request, so the page is usually
+    // there when the navigation happens (the navigation itself shares the same request).
+    function prefetchArticle(id) { return function () { R.prefetch('getArticle', id); }; }
+    function articleCard(it, onChange, multi) {
       var saved = !!it.saved;
       var saveBtn = h('button', { class: 'btn secondary small', onclick: function () { R.API('saveLibrary', it.article_id, { saved: !saved }).then(function () { saved = !saved; saveBtn.textContent = saved ? t('feed.unsave') : t('feed.save'); R.toast(t('common.saved_ok'), 'ok'); }).catch(R.showErr); } }, saved ? t('feed.unsave') : t('feed.save'));
       var rs = readSelect(it, onChange); rs.style.width = 'auto'; rs.style.padding = '3px 8px'; rs.style.fontSize = '13px';
-      var scores = it.scores || [], multi = activeProjects().length > 1;
+      var scores = it.scores || [];
+      if (multi === undefined) multi = activeProjects().length > 1;
       var scoreChips = scores.map(function (s) { return R.chip((multi ? s.project_id + ' ' : '') + R.score(s.relevance) + (s.is_eligible ? '' : ' (' + t('art.reason_' + s.reason) + ')'), s.is_eligible ? 'project' : '', t('feed.score_label') + (multi ? ' · ' + s.project_id : '') + ' · ' + t('feed.why')); });
       var clusters = [];
       scores.forEach(function (s) { s.clusters.forEach(function (c) { if (clusters.indexOf(c) < 0) clusters.push(c); }); });
       var published = R.fmtDate(it.published_at), seen = R.fmtDate(it.first_seen_at);
       var showSeen = it.first_seen_at && it.published_at && Math.abs(new Date(it.first_seen_at) - new Date(it.published_at)) > 86400000 * 1.5;
+      var sources = it.source_count || (it.source_ids || []).length || 1; // kept by the engine on the article (Article_Sources is not loaded for a list page)
       var card = h('div', { class: 'article card' + (it.status === 'needs_review' ? ' needs-review' : ' ' + it.status) },
-        h('h3', { class: 'title' }, h('a', { href: '#/article/' + it.article_id, dir: 'auto' }, it.title)),
+        h('h3', { class: 'title' }, h('a', { href: '#/article/' + it.article_id, dir: 'auto', on: { pointerdown: prefetchArticle(it.article_id), mouseover: prefetchArticle(it.article_id), focus: prefetchArticle(it.article_id) } }, it.title)),
         h('div', { class: 'meta' }, h('span', { dir: 'auto' }, it.authors_display || ''), it.venue ? h('span', null, ' · ' + it.venue) : null, h('span', { class: 'muted' }, ' · ' + t('feed.published') + ' ' + published), showSeen ? h('span', { class: 'muted' }, ' · ' + t('feed.discovered') + ' ' + seen) : null, !it.metadata_complete ? R.chip(t('feed.title_only'), 'warn') : null),
         h('div', { class: 'badges' }, scoreChips.length ? scoreChips : R.chip(t('art.not_matched')), clusters.length ? R.chip(clusters.join(' · '), 'info', t('feed.filter_cluster')) : null, R.chip(t('feed.type_' + it.type)),
           it.status === 'needs_review' ? R.chip(t('feed.review_notice'), 'warn') : null, it.status === 'excluded' ? R.chip(t('feed.excluded'), 'err') : null, it.status === 'retracted' ? R.chip(t('feed.retracted'), 'err') : null,
-          (it.source_ids || []).length > 1 ? R.chip((it.source_ids.length) + '× ' + t('art.source_count')) : null),
+          sources > 1 ? R.chip(sources + '× ' + t('art.source_count')) : null),
         h('div', { class: 'actions' }, R.link(it.canonical_url, t('feed.open_source'), 'btn secondary small'), saveBtn, rs));
       return card;
     }
@@ -965,15 +1104,16 @@
           a.keywords_display && a.keywords_display !== a.subjects ? h('div', null, h('span', { class: 'muted' }, t('art.keywords') + ': '), h('span', { dir: 'auto' }, a.keywords_display)) : null,
           a.citation_count !== null && a.citation_count !== undefined ? h('div', { class: 'muted' }, t('art.citation_count') + ': ' + a.citation_count) : null),
         h('div', { class: 'row', style: 'margin-top:10px' }, R.link(a.canonical_url, t('art.open_page'), 'btn'))));
-      right.appendChild(scoresCard(d.scores || []));
+      right.appendChild(scoresCard(d.scores || [], d.hidden_scores || 0));
       right.appendChild(libraryCard(d));
       right.appendChild(exportCard(a));
       if (a.status === 'needs_review') right.appendChild(reviewCard(d));
       root.appendChild(h('div', { class: 'detail-grid' }, left, right));
     }
-    function scoresCard(scores) {
+    function scoresCard(scores, hidden) {
       var card = h('div', { class: 'card' }, h('h2', null, t('art.why')));
-      if (!scores.length) { card.appendChild(h('p', { class: 'muted small' }, t('art.not_matched'))); return card; }
+      if (!scores.length) { card.appendChild(h('p', { class: 'muted small' }, t(hidden ? 'art.hidden_only' : 'art.not_matched'))); return card; }
+      if (hidden) card.appendChild(h('p', { class: 'muted small', style: 'margin:0 0 8px' }, t('art.hidden_scores', { n: hidden })));
       scores.forEach(function (s) {
         var e = s.score_explanation || {};
         var byField = {};
@@ -1039,11 +1179,7 @@
     var V = R.V = R.V || {};
     var t = R.t, h = R.h, clear = R.clear;
     function once(root, ev, fn) { var key = '_rr_' + ev; if (root[key]) root.removeEventListener(ev, root[key]); root[key] = fn; root.addEventListener(ev, fn); }
-    function loadOrFail(root, promise, render) {
-      clear(root).appendChild(R.state('loading'));
-      promise.then(function (data) { clear(root); try { render(data); } catch (e) { clear(root).appendChild(R.state('error', String(e && e.message || e))); } })
-        .catch(function (e) { clear(root).appendChild(R.state('error', R.errorMessage(e), function () { loadOrFail(root, promise, render); })); });
-    }
+    var loadOrFail = function (root, promise, render) { R.loadOrFail(root, promise, render); }; // shared (ClientCore): cached answers render at once, Retry refetches
     function head(text, subtitle) {
       var el = h('div', null, h('div', { class: 'toolbar', style: 'margin-bottom:4px' }, h('h1', { style: 'margin:0;font-size:20px' }, text)), subtitle ? h('p', { class: 'muted small', style: 'margin:0 0 12px' }, subtitle) : null);
       return el;
@@ -1268,7 +1404,8 @@
           body.appendChild(h('p', { class: 'muted small' }, t('common.results', { n: r.total })));
           r.items.forEach(function (it) {
             var cb = h('input', { type: 'checkbox', checked: !!libSel[it.article_id], on: { change: function (e) { if (e.target.checked) libSel[it.article_id] = true; else delete libSel[it.article_id]; var c = document.getElementById('libSelCount'); if (c) c.textContent = Object.keys(libSel).length ? t('lib.select') + ': ' + Object.keys(libSel).length : ''; } } });
-            var card = h('div', { class: 'article card' }, h('div', { class: 'row', style: 'align-items:flex-start' }, h('label', { class: 'check' }, cb), h('div', { class: 'grow' }, h('h3', { class: 'title' }, h('a', { href: '#/article/' + it.article_id, dir: 'auto' }, it.title)), h('div', { class: 'meta' }, h('span', { dir: 'auto' }, it.authors_display || ''), it.venue ? ' · ' + it.venue : '', ' · ' + R.fmtDate(it.published_at)), h('div', { class: 'badges' }, (it.scores || []).map(function (s) { return R.chip((it.scores.length > 1 ? s.project_id + ' ' : '') + R.score(s.relevance), s.is_eligible ? 'project' : ''); }), (it.scores || []).some(function (s) { return s.clusters.length; }) ? R.chip([].concat.apply([], it.scores.map(function (s) { return s.clusters; })).filter(function (c, i, arr) { return arr.indexOf(c) === i; }).join(' · '), 'info') : null))));
+            var warm = function () { R.prefetch('getArticle', it.article_id); }; // the detail is usually ready when the click lands
+            var card = h('div', { class: 'article card' }, h('div', { class: 'row', style: 'align-items:flex-start' }, h('label', { class: 'check' }, cb), h('div', { class: 'grow' }, h('h3', { class: 'title' }, h('a', { href: '#/article/' + it.article_id, dir: 'auto', on: { pointerdown: warm, mouseover: warm, focus: warm } }, it.title)), h('div', { class: 'meta' }, h('span', { dir: 'auto' }, it.authors_display || ''), it.venue ? ' · ' + it.venue : '', ' · ' + R.fmtDate(it.published_at)), h('div', { class: 'badges' }, (it.scores || []).map(function (s) { return R.chip((it.scores.length > 1 ? s.project_id + ' ' : '') + R.score(s.relevance), s.is_eligible ? 'project' : ''); }), (it.scores || []).some(function (s) { return s.clusters.length; }) ? R.chip([].concat.apply([], it.scores.map(function (s) { return s.clusters; })).filter(function (c, i, arr) { return arr.indexOf(c) === i; }).join(' · '), 'info') : null))));
             body.appendChild(card);
           });
         }).catch(function (e) { clear(body).appendChild(R.state('error', R.errorMessage(e), load)); });
@@ -1468,7 +1605,12 @@
     function setIcon(id, name) { var b = document.getElementById(id); if (!b) return; R.clear(b); b.appendChild(R.icon(name)); }
     function topbarIcons() { setIcon('menuBtn', 'menu'); setIcon('themeBtn', R.S.theme === 'dark' ? 'sun' : 'moon'); }
     function route() {
+      // Remember where the previous page was left; a page re-opened from the cache renders at once and
+      // comes back to that position (article → back → the same place in the feed).
+      var target = location.hash || '#/dashboard';
+      if (R.S.lastHash) scrollMemo(R.S.lastHash, window.scrollY || 0);
       R.parseHash();
+      R.bump(view); // whatever the previous page still has in flight must not render into this one
       R.clear(view);
       closeDrawer();
       var name = R.S.route, p = R.S.params;
@@ -1477,9 +1619,15 @@
       var render = { dashboard: function () { R.V.dashboard(view); }, graph: function () { R.V.graph(view); }, feed: function () { R.V.feed(view, false); }, explorer: function () { R.V.feed(view, true); },
         article: function () { if (p[0]) R.V.article(view, p[0]); else R.go('explorer'); }, projects: function () { R.V.projects(view); }, following: function () { R.V.following(view); },
         library: function () { R.V.library(view); }, sources: function () { R.V.sources(view); }, monitor: function () { R.V.monitor(view); }, settings: function () { R.V.settings(view); } };
+      R.S.scrollTarget = memoGet(target); // consumed by the first render of this page (R.settleScroll)
       try { (render[name] || render.dashboard)(); } catch (e) { R.clear(view).appendChild(R.state('error', String(e && e.message || e))); }
-      window.scrollTo(0, 0);
+      R.S.lastHash = target;
+      if (R.S.scrollTarget === null || R.S.scrollTarget === undefined) window.scrollTo(0, 0);
+      else setTimeout(R.settleScroll, 0); // a page that renders nothing asynchronous still lands at its position
     }
+    var scrollMemoMap = {};
+    function scrollMemo(hash, y) { delete scrollMemoMap[hash]; scrollMemoMap[hash] = y; var keys = Object.keys(scrollMemoMap); if (keys.length > 60) delete scrollMemoMap[keys[0]]; }
+    function memoGet(hash) { return Object.prototype.hasOwnProperty.call(scrollMemoMap, hash) ? scrollMemoMap[hash] : null; }
     var TAB = { dashboard: ['nav.dashboard', 'dashboard'], graph: ['nav.graph', 'graph'], feed: ['nav.feed', 'feed'], explorer: ['nav.explorer', 'explorer'], library: ['nav.library', 'library'] };
     // Phones: the Reading section as tabs (Manage lives behind the top-bar menu button). The Feed tab
     // carries the unread count as soon as the dashboard has reported it.
@@ -1540,8 +1688,21 @@
       R.renderNav = function () { origRender(); renderBottom(); };
       // Installable app: the first call waits for the Google sign-in (sign-in view) when no session is stored.
       var ready = window.RR.Pwa ? window.RR.Pwa.ready() : Promise.resolve();
-      ready.then(function () { return R.refreshBootstrap(); }).then(function () {
-        route();
+      function afterBootstrap(b) {
+        if (b && b.upgrade && b.upgrade.applied) R.toast(R.t('app.upgraded', { notes: (b.upgrade.notes || []).concat(b.upgrade.migrations.length ? ['schema v' + b.schema_version] : []).join(' · ') || R.t('app.upgraded_plain') }), 'ok', 9000);
+      }
+      function shape(b) { return JSON.stringify([b.page_size, (b.projects || []).map(function (p) { return p.project_id + ':' + (p.active !== false); }), (b.clusters || []).map(function (c) { return c.cluster_id; }), (b.sources || []).map(function (s) { return s.source_id; })]); }
+      ready.then(function () {
+        var cachedBoot = R.cached('getBootstrap');
+        if (cachedBoot) { // seen before: the page shows at once while the server answers in the background
+          R.S.bootstrap = cachedBoot; R.renderNav(); R.renderTopbar(); route();
+          return R.fresh('getBootstrap').then(function (b) {
+            var same = shape(b) === shape(cachedBoot);
+            R.S.bootstrap = b; R.renderTopbar(); R.renderNav(); afterBootstrap(b);
+            if (!same || (b.upgrade && b.upgrade.applied)) { R.cacheClear(); route(); } // projects, clusters or page size changed (another tab, an upgrade): redraw with the new shape
+          }).catch(function (e) { if (window.RR.Pwa && window.RR.Pwa.signinVisible()) return; R.showErr(e); });
+        }
+        return R.refreshBootstrap().then(function (b) { afterBootstrap(b); route(); });
       }).catch(function (e) {
         if (window.RR.Pwa && window.RR.Pwa.signinVisible()) { renderBottom(); return; } // the sign-in view is showing; signing in reloads
         R.clear(view).appendChild(R.state('error', R.errorMessage(e), function () { location.reload(); }));
